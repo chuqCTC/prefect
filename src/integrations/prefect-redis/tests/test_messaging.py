@@ -91,6 +91,12 @@ async def publisher(broker: str, cache: Cache) -> Publisher:
 
 
 @pytest.fixture
+def no_trim_min_age(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let trims remove entries published moments ago."""
+    monkeypatch.setenv("PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_MIN_AGE", "0")
+
+
+@pytest.fixture
 async def consumer(broker: str) -> Consumer:
     """Create a consumer instance for testing."""
     return create_consumer("message-tests")
@@ -581,6 +587,7 @@ async def test_ephemeral_subscription_does_not_skip_messages_received_during_han
     assert [message.data for message in captured_messages] == ["first", "second"]
 
 
+@pytest.mark.usefixtures("no_trim_min_age")
 async def test_ephemeral_subscription_trims_stream_without_consumer_groups(
     redis: Redis, broker: str, publisher: Publisher
 ):
@@ -647,6 +654,7 @@ async def test_publisher_respects_batch_size(
         assert message.attributes == {"id": str(i)}
 
 
+@pytest.mark.usefixtures("no_trim_min_age")
 async def test_trimming_streams(
     redis: Redis, publisher: Publisher, consumer_a: Consumer, consumer_b: Consumer
 ) -> None:
@@ -842,6 +850,7 @@ async def test_ephemeral_subscription_on_empty_topic_does_not_error(broker: str)
     mock_warning.assert_not_called()
 
 
+@pytest.mark.usefixtures("no_trim_min_age")
 async def test_trimming_skips_idle_consumer_groups(
     redis: Redis, monkeypatch: pytest.MonkeyPatch
 ):
@@ -971,6 +980,20 @@ async def test_trimming_compares_ids_numerically(redis: Redis):
 
     remaining = [message_id for message_id, _ in await redis.xrange(stream_name)]
     assert remaining == [f"1000-{i}" for i in range(2, 11)]
+
+
+async def test_trimming_keeps_entries_younger_than_min_age(redis: Redis):
+    """Readers outside consumer groups may not have read these entries yet."""
+    stream_name = "test-trim-min-age-stream"
+    await redis.xadd(stream_name, {"data": "old"}, id="1000-1")
+    recent_ids = [await redis.xadd(stream_name, {"data": f"new{i}"}) for i in range(3)]
+
+    await redis.xgroup_create(stream_name, "ahead", id="$")
+
+    await _trim_stream_to_lowest_delivered_id(stream_name)
+
+    remaining = [message_id for message_id, _ in await redis.xrange(stream_name)]
+    assert remaining == recent_ids
 
 
 async def test_trimming_warns_when_skipping_group_with_unread_entries(redis: Redis):

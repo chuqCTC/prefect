@@ -120,6 +120,7 @@ class RedisMessagingConsumerSettings(PrefectBaseSettings):
         PREFECT_REDIS_MESSAGING_CONSUMER_MAX_RETRIES=3
         PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_EVERY=60
         PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_IDLE_THRESHOLD=300
+        PREFECT_REDIS_MESSAGING_CONSUMER_TRIM_MIN_AGE=60
         ```
     """
 
@@ -135,6 +136,14 @@ class RedisMessagingConsumerSettings(PrefectBaseSettings):
     max_retries: int = Field(default=3)
     trim_every: TimeDelta = Field(default=timedelta(seconds=60))
     trim_idle_threshold: TimeDelta = Field(default=timedelta(minutes=5))
+    trim_min_age: TimeDelta = Field(
+        default=timedelta(seconds=60),
+        description=(
+            "Never trim entries younger than this. Readers outside consumer groups, "
+            "such as ephemeral subscriptions, can fall this far behind without "
+            "missing messages."
+        ),
+    )
     should_process_pending_messages: bool = Field(default=True)
     starting_message_id: str = Field(default="0")
     automatically_acknowledge: bool = Field(default=True)
@@ -820,6 +829,8 @@ async def _trim_stream_to_lowest_delivered_id(
     groups that have not read anything yet, are excluded from the trimming
     calculation to prevent inactive groups from blocking stream trimming.
 
+    Entries younger than `trim_min_age` are kept for readers outside consumer groups.
+
     Args:
         stream_name: The name of the Redis stream to trim
         latest_delivered_id: The latest ID delivered to a non-consumer-group reader.
@@ -895,6 +906,11 @@ async def _trim_stream_to_lowest_delivered_id(
     if not floor_ids:
         logger.debug(f"No active consumer groups found for stream {stream_name}")
         return
+
+    # Stream IDs are stamped with the Redis server's clock, so measure age with it
+    seconds, microseconds = await redis_client.time()
+    min_age_ms = int(settings.trim_min_age.total_seconds() * 1000)
+    floor_ids.append(str(seconds * 1000 + microseconds // 1000 - min_age_ms))
 
     lowest_id = min(floor_ids, key=_parse_stream_id)
 
